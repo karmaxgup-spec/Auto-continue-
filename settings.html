@@ -1,0 +1,64 @@
+<div id="ynac_settings" class="ynac-panel">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <b>Y/N Auto-Continue</b>
+            <span id="ynac_status" class="ynac-status">Active</span>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <p class="ynac-intro">
+                At the end of each reply the model writes <b>y</b> (keep going) or <b>n</b> (done) on its own line.
+                On <b>y</b>, the extension sends an empty message, the same as pressing Enter. The marker is then removed from the saved reply and from later prompts.
+            </p>
+
+            <label class="checkbox_label ynac-row">
+                <input id="ynac_enabled" type="checkbox" />
+                <span>Enable</span>
+            </label>
+            <label class="checkbox_label ynac-row">
+                <input id="ynac_auto" type="checkbox" />
+                <span>Ask the model for y/n and continue on y</span>
+            </label>
+            <label class="checkbox_label ynac-row">
+                <input id="ynac_strip" type="checkbox" />
+                <span>Remove the marker from displayed replies</span>
+            </label>
+            <label class="checkbox_label ynac-row">
+                <input id="ynac_strip_n" type="checkbox" />
+                <span>Also remove an n marker (not only y)</span>
+            </label>
+            <label class="checkbox_label ynac-row">
+                <input id="ynac_toasts" type="checkbox" />
+                <span>Show notifications</span>
+            </label>
+
+            <div class="ynac-grid">
+                <label class="ynac-field">
+                    <span>Max auto-continues in a row</span>
+                    <input id="ynac_max" class="text_pole" type="number" min="1" max="50" step="1" />
+                </label>
+                <label class="ynac-field">
+                    <span>Delay before continuing (ms)</span>
+                    <input id="ynac_delay" class="text_pole" type="number" min="300" max="10000" step="100" />
+                </label>
+            </div>
+
+            <div class="ynac-block">
+                <div class="ynac-block-title">Current state</div>
+                <div class="ynac-metrics">
+                    <div class="ynac-metric"><span class="ynac-metric-label">Chain</span><span id="ynac_chain" class="ynac-metric-value">0 / 5</span></div>
+                    <div class="ynac-metric"><span class="ynac-metric-label">Last marker</span><span id="ynac_last" class="ynac-metric-value">—</span></div>
+                </div>
+                <div id="ynac_describe" class="ynac-describe"></div>
+            </div>
+
+            <div class="ynac-actions">
+                <button id="ynac_show_instruction" class="menu_button" type="button">Show instruction</button>
+                <button id="ynac_reset" class="menu_button" type="button">Reset chain counter</button>
+            </div>
+            <div id="ynac_instruction" class="ynac-instruction" aria-live="polite"></div>
+
+            <div class="ynac-hint">Slash command: <code>/yn-chain-reset</code></div>
+        </div>
+    </div>
+</div>

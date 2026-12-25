@@ -1,0 +1,140 @@
+/* Y/N Auto-Continue. All selectors use the .ynac- or #ynac_ prefix. */
+
+.ynac-panel {
+    --ynac-ok: #4cc38a;
+    --ynac-muted: color-mix(in srgb, currentColor 60%, transparent);
+    --ynac-line: color-mix(in srgb, currentColor 14%, transparent);
+    --ynac-radius: 8px;
+}
+
+.ynac-panel .inline-drawer-header {
+    gap: 10px;
+    align-items: center;
+}
+
+.ynac-status {
+    margin-left: auto;
+    margin-right: 6px;
+    font-size: 0.8em;
+    padding: 2px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--ynac-line);
+    transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.ynac-status.ynac-on {
+    background: color-mix(in srgb, var(--ynac-ok) 22%, transparent);
+    border-color: var(--ynac-ok);
+}
+
+.ynac-status.ynac-off {
+    color: var(--ynac-muted);
+}
+
+.ynac-panel .ynac-intro {
+    margin: 6px 0 12px;
+    line-height: 1.5;
+    color: var(--ynac-muted);
+}
+
+.ynac-panel .ynac-row {
+    margin: 6px 0;
+}
+
+.ynac-panel .ynac-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+    margin: 10px 0;
+}
+
+.ynac-panel .ynac-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.ynac-panel .ynac-field > span {
+    font-size: 0.9em;
+    color: var(--ynac-muted);
+}
+
+.ynac-panel .ynac-block {
+    margin: 12px 0;
+    padding: 10px 12px;
+    border: 1px solid var(--ynac-line);
+    border-radius: var(--ynac-radius);
+}
+
+.ynac-panel .ynac-block-title {
+    font-weight: 600;
+    margin-bottom: 8px;
+}
+
+.ynac-panel .ynac-metrics {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.ynac-panel .ynac-metric {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px;
+    border-radius: 6px;
+    background: color-mix(in srgb, currentColor 6%, transparent);
+}
+
+.ynac-panel .ynac-metric-label {
+    font-size: 0.8em;
+    color: var(--ynac-muted);
+}
+
+.ynac-panel .ynac-metric-value {
+    font-size: 1.15em;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.ynac-panel .ynac-describe {
+    margin-top: 8px;
+    font-size: 0.88em;
+    color: var(--ynac-muted);
+    line-height: 1.4;
+}
+
+.ynac-panel .ynac-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.ynac-panel .ynac-actions .menu_button {
+    flex: 1 1 100%;
+    margin: 0;
+    text-align: center;
+    white-space: normal;
+}
+
+.ynac-panel .ynac-instruction {
+    margin-top: 10px;
+    font-size: 0.9em;
+    line-height: 1.45;
+    padding: 8px 10px;
+    border-left: 3px solid var(--ynac-ok);
+    background: color-mix(in srgb, currentColor 5%, transparent);
+    border-radius: 0 6px 6px 0;
+    min-height: 0;
+}
+
+.ynac-panel .ynac-instruction:empty {
+    display: none;
+}
+
+.ynac-panel .ynac-hint {
+    margin-top: 12px;
+    font-size: 0.85em;
+    color: var(--ynac-muted);
+}

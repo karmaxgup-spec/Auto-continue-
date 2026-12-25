@@ -1,0 +1,356 @@
+// st-yn-autocontinue
+//
+// The model is asked, at the end of every reply, to finish with a single line:
+//   "y"  -> it wants the user to send another message
+//   "n"  -> it is finished
+//
+// When it writes "y", this extension presses send with an empty box (the same
+// path as the Enter key or the send button), which continues the chat.
+// The y/n marker is removed from the saved reply, and it is removed from the
+// history in later payloads, so the model does not see its own markers.
+//
+// Names used: extension_settings.st_yn_autocontinue, globalThis.stYnAutoContinueInterceptor
+// (manifest generate_interceptor), the extension prompt key "st_yn_autocontinue_prompt",
+// the slash command /yn-chain-reset, and DOM ids prefixed with "ynac_".
+
+import {
+    chat,
+    event_types,
+    eventSource,
+    extension_prompt_roles,
+    extension_prompt_types,
+    saveChatDebounced,
+    saveSettingsDebounced,
+    sendChatInput,
+    setExtensionPrompt,
+    updateMessageBlock,
+} from '../../../../script.js';
+import { extension_settings, renderExtensionTemplateAsync } from '../../../extensions.js';
+import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.js';
+import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
+
+const KEY = 'st_yn_autocontinue';
+const DISPLAY_NAME = 'Y/N Auto-Continue';
+const FOLDER = 'third-party/st-yn-autocontinue';
+const PROMPT_KEY = 'st_yn_autocontinue_prompt';
+
+const INSTRUCTION = [
+    'At the very end of your reply, add one final line that contains only the letter y or the letter n.',
+    'Write y if you want the user to send another message so the conversation can continue.',
+    'Write n if you are finished and do not need a reply.',
+    'Write nothing after that letter.',
+].join(' ');
+
+/** Matches a standalone y or n at the end of the text, optionally wrapped in markdown or punctuation. */
+const MARKER_RE = /(^|\s)[*_`"'(]*([yn])[*_`"')]*[.!]?\s*$/i;
+
+/** Message types that may trigger an automatic continue. Swipes, quiet and impersonate never do. */
+const CONTINUE_TYPES = ['normal', 'continue'];
+
+const DEFAULTS = Object.freeze({
+    enabled: true,
+    auto_continue: true,
+    strip_marker: true,
+    strip_n: true,
+    max_auto_continues: 5,
+    delay_ms: 1200,
+    show_toasts: true,
+});
+
+/** @type {typeof DEFAULTS} */
+let settings;
+
+// Runtime state (not saved).
+let chainCount = 0;
+let pendingContinue = false;
+let lastSignal = null;
+
+/**
+ * Reads the y/n marker from the end of a message.
+ * @param {string} text
+ * @returns {{signal: 'y'|'n', before: string}|null} The marker, and the text before it, or null when there is none.
+ */
+export function parseMarker(text) {
+    const trimmed = String(text ?? '').replace(/\s+$/, '');
+    const match = MARKER_RE.exec(trimmed);
+    if (!match) return null;
+    return {
+        signal: /** @type {'y'|'n'} */ (match[2].toLowerCase()),
+        before: trimmed.slice(0, match.index).replace(/\s+$/, ''),
+    };
+}
+
+/**
+ * Returns the text with any trailing y/n marker removed. Used for payload history, where both letters go.
+ * @param {string} text
+ * @returns {string}
+ */
+export function stripAnyMarker(text) {
+    const parsed = parseMarker(text);
+    return parsed ? parsed.before : String(text ?? '');
+}
+
+/** @param {'y'|'n'} signal */
+function shouldStripForDisplay(signal) {
+    return signal === 'y' || (signal === 'n' && settings.strip_n);
+}
+
+function loadSettings() {
+    if (!extension_settings[KEY] || typeof extension_settings[KEY] !== 'object') {
+        extension_settings[KEY] = {};
+    }
+    const target = extension_settings[KEY];
+    for (const [key, value] of Object.entries(DEFAULTS)) {
+        if (target[key] === undefined) target[key] = value;
+    }
+    target.max_auto_continues = clampInt(target.max_auto_continues, 1, 50, DEFAULTS.max_auto_continues);
+    target.delay_ms = clampInt(target.delay_ms, 300, 10000, DEFAULTS.delay_ms);
+    settings = target;
+    return settings;
+}
+
+function clampInt(value, min, max, fallback) {
+    const n = Number.parseInt(String(value), 10);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+}
+
+function save() {
+    saveSettingsDebounced();
+}
+
+function notify(message, kind = 'info') {
+    console.info(`[${DISPLAY_NAME}] ${message}`);
+    if (!settings.show_toasts) return;
+    try {
+        const toast = globalThis.toastr;
+        if (toast && typeof toast[kind] === 'function') toast[kind](message, DISPLAY_NAME);
+    } catch {
+        // Notifications are optional.
+    }
+}
+
+/** Puts the instruction at the end of the payload while auto-continue is on. */
+function updateInstruction() {
+    if (settings.enabled && settings.auto_continue) {
+        setExtensionPrompt(PROMPT_KEY, INSTRUCTION, extension_prompt_types.IN_CHAT, 0, false, extension_prompt_roles.SYSTEM);
+    } else {
+        setExtensionPrompt(PROMPT_KEY, '', extension_prompt_types.NONE, 0);
+    }
+}
+
+/**
+ * Generation interceptor. Removes trailing y/n markers from earlier assistant messages in the payload.
+ * The saved chat is not touched; these are copies made for this request only.
+ * @param {Array<any>} coreChat
+ */
+function interceptor(coreChat) {
+    if (!settings?.enabled || !Array.isArray(coreChat)) return;
+    for (const item of coreChat) {
+        if (!item || item.is_user || item.is_system || typeof item.mes !== 'string') continue;
+        const stripped = stripAnyMarker(item.mes);
+        if (stripped !== item.mes) item.mes = stripped;
+    }
+}
+
+/** @param {number} messageId @param {string} type */
+function onMessageReceived(messageId, type) {
+    if (!settings.enabled) return;
+    const message = chat[messageId];
+    if (!message || message.is_user || message.is_system) return;
+
+    const parsed = parseMarker(message.mes);
+    lastSignal = parsed ? parsed.signal : null;
+    pendingContinue = !!parsed && parsed.signal === 'y' && settings.auto_continue && CONTINUE_TYPES.includes(type);
+
+    if (parsed?.signal === 'n') {
+        chainCount = 0;
+    }
+
+    // Schedule first, so a display problem below can never block the continue.
+    if (pendingContinue) {
+        scheduleContinue();
+    }
+
+    if (parsed && settings.strip_marker && shouldStripForDisplay(parsed.signal)) {
+        message.mes = parsed.before;
+        if (message.extra && typeof message.extra.display_text === 'string') {
+            const displayParsed = parseMarker(message.extra.display_text);
+            if (displayParsed) message.extra.display_text = displayParsed.before;
+        }
+        try {
+            updateMessageBlock(messageId, message);
+        } catch (error) {
+            console.warn(`[${DISPLAY_NAME}] Could not redraw message ${messageId}.`, error);
+        }
+        saveChatDebounced();
+    }
+
+    updateStatus();
+}
+
+async function waitForIdle(timeoutMs = 30000) {
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+        const stopVisible = $('#mes_stop').css('display') !== 'none';
+        if (!stopVisible) return true;
+        await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    return false;
+}
+
+function scheduleContinue() {
+    setTimeout(async () => {
+        if (!pendingContinue) return;
+        pendingContinue = false;
+
+        if (chainCount >= settings.max_auto_continues) {
+            notify(`Reached ${settings.max_auto_continues} automatic continues. Send a message to resume.`, 'warning');
+            updateStatus();
+            return;
+        }
+
+        const idle = await waitForIdle();
+        if (!idle) {
+            notify('Automatic continue skipped: the reply was still running.', 'warning');
+            return;
+        }
+
+        const typed = String($('#send_textarea').val() ?? '');
+        if (typed.trim()) {
+            notify('You started typing, so the automatic continue was skipped.', 'info');
+            return;
+        }
+
+        chainCount++;
+        updateStatus();
+        notify(`Model said y. Continuing (${chainCount}/${settings.max_auto_continues}).`, 'info');
+        await sendChatInput();
+    }, settings.delay_ms);
+}
+
+function onGenerationStopped() {
+    pendingContinue = false;
+    updateStatus();
+}
+
+function onUserSent() {
+    chainCount = 0;
+    pendingContinue = false;
+    updateStatus();
+}
+
+function resetChain() {
+    chainCount = 0;
+    pendingContinue = false;
+    updateStatus();
+}
+
+function describeState() {
+    const lastText = lastSignal ? lastSignal : 'none yet';
+    return `Chain: ${chainCount}/${settings.max_auto_continues}. Last marker: ${lastText}. Auto-continue ${settings.auto_continue ? 'on' : 'off'}.`;
+}
+
+function updateStatus() {
+    const $root = $('#ynac_settings');
+    if (!$root.length) return;
+    $('#ynac_status').text(settings.enabled ? (settings.auto_continue ? 'Active' : 'Strip only') : 'Paused')
+        .toggleClass('ynac-on', !!settings.enabled && !!settings.auto_continue)
+        .toggleClass('ynac-off', !settings.enabled || !settings.auto_continue);
+    $('#ynac_chain').text(`${chainCount} / ${settings.max_auto_continues}`);
+    $('#ynac_last').text(lastSignal ? lastSignal.toUpperCase() : '—');
+    $('#ynac_describe').text(describeState());
+}
+
+function refreshSettingsPanel() {
+    if (!$('#ynac_settings').length) return;
+    $('#ynac_enabled').prop('checked', !!settings.enabled);
+    $('#ynac_auto').prop('checked', !!settings.auto_continue);
+    $('#ynac_strip').prop('checked', !!settings.strip_marker);
+    $('#ynac_strip_n').prop('checked', !!settings.strip_n);
+    $('#ynac_toasts').prop('checked', !!settings.show_toasts);
+    $('#ynac_max').val(settings.max_auto_continues);
+    $('#ynac_delay').val(settings.delay_ms);
+    $('#ynac_describe').text(describeState());
+    updateStatus();
+}
+
+function bindSettingsPanel() {
+    const toggle = (id, key) => $(`#${id}`).on('change', function () {
+        settings[key] = !!$(this).prop('checked');
+        save();
+        updateInstruction();
+        refreshSettingsPanel();
+    });
+    toggle('ynac_enabled', 'enabled');
+    toggle('ynac_auto', 'auto_continue');
+    toggle('ynac_strip', 'strip_marker');
+    toggle('ynac_strip_n', 'strip_n');
+    toggle('ynac_toasts', 'show_toasts');
+
+    $('#ynac_max').on('change', function () {
+        settings.max_auto_continues = clampInt($(this).val(), 1, 50, DEFAULTS.max_auto_continues);
+        save();
+        refreshSettingsPanel();
+    });
+    $('#ynac_delay').on('change', function () {
+        settings.delay_ms = clampInt($(this).val(), 300, 10000, DEFAULTS.delay_ms);
+        save();
+        refreshSettingsPanel();
+    });
+    $('#ynac_reset').on('click', () => {
+        resetChain();
+        refreshSettingsPanel();
+        notify('Chain counter reset.', 'success');
+    });
+    $('#ynac_show_instruction').on('click', () => {
+        $('#ynac_instruction').text(settings.enabled && settings.auto_continue ? INSTRUCTION : 'Off. Turn on auto-continue to send the instruction.');
+    });
+}
+
+function registerCommands() {
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'yn-chain-reset',
+        callback: async () => {
+            resetChain();
+            refreshSettingsPanel();
+            return 'Y/N Auto-Continue: chain counter reset.';
+        },
+        helpString: 'Resets the Y/N Auto-Continue counter so the next "y" can continue again.',
+        returns: 'a confirmation string',
+    }));
+}
+
+async function addSettingsPanel() {
+    try {
+        const html = await renderExtensionTemplateAsync(FOLDER, 'settings', {});
+        $('#extensions_settings2').append(html);
+        bindSettingsPanel();
+        refreshSettingsPanel();
+    } catch (error) {
+        console.error(`[${DISPLAY_NAME}] Could not render settings panel.`, error);
+    }
+}
+
+/**
+ * Entry point, called by SillyTavern on activation.
+ */
+export async function init() {
+    loadSettings();
+    globalThis.stYnAutoContinueInterceptor = interceptor;
+
+    if (!globalThis.__stYnAutoContinueListening) {
+        globalThis.__stYnAutoContinueListening = true;
+        eventSource.on(event_types.MESSAGE_RECEIVED, onMessageReceived);
+        eventSource.on(event_types.GENERATION_STOPPED, onGenerationStopped);
+        eventSource.on(event_types.MESSAGE_SENT, onUserSent);
+    }
+
+    updateInstruction();
+    registerCommands();
+    await addSettingsPanel();
+    console.info(`[${DISPLAY_NAME}] ready.`);
+}
+
+// Exported for tests.
+export const __test__ = { INSTRUCTION, MARKER_RE, interceptor, onMessageReceived, updateInstruction, getSettings: () => settings };
