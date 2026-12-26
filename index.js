@@ -183,11 +183,39 @@ function onMessageReceived(messageId, type) {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-/** Waits until SillyTavern is no longer generating or sending. Uses the same flag the Enter key checks. */
+/**
+ * True while SillyTavern is generating or sending. Uses the context helper when this version has it,
+ * and the stop button otherwise. The stop button is shown for the whole generation.
+ * @returns {boolean}
+ */
+function isBusy() {
+    try {
+        const c = ctx();
+        if (typeof c.isGenerating === 'function' && c.isGenerating()) return true;
+    } catch {
+        // Fall through to the stop button check.
+    }
+    return $('#mes_stop').css('display') !== 'none';
+}
+
+/**
+ * Presses send with an empty box. Uses the context send entry point when present, otherwise the Send button.
+ * Both run SillyTavern's own send code, the same code Enter uses.
+ */
+async function pressSend() {
+    const c = ctx();
+    if (c.chatInput && typeof c.chatInput.send === 'function') {
+        await c.chatInput.send();
+        return;
+    }
+    $('#send_but').trigger('click');
+}
+
+/** Waits until SillyTavern is no longer generating or sending. */
 async function waitForIdle(timeoutMs = 60000) {
     const started = Date.now();
     while (Date.now() - started < timeoutMs) {
-        if (!ctx().isGenerating()) return true;
+        if (!isBusy()) return true;
         await sleep(250);
     }
     return false;
@@ -197,20 +225,19 @@ async function waitForIdle(timeoutMs = 60000) {
 async function waitForStart(timeoutMs = 2500) {
     const started = Date.now();
     while (Date.now() - started < timeoutMs) {
-        if (ctx().isGenerating()) return true;
+        if (isBusy()) return true;
         await sleep(100);
     }
     return false;
 }
 
 /**
- * Presses send with an empty box, the same action as Enter, and checks that a generation begins.
- * Retries a few times in case SillyTavern was still busy.
+ * Presses send with an empty box and checks that a generation begins. Retries a few times in case SillyTavern was still busy.
  * @returns {Promise<boolean>}
  */
 async function startGeneration() {
     for (let attempt = 1; attempt <= 3; attempt++) {
-        await ctx().chatInput.send();
+        await pressSend();
         if (await waitForStart()) return true;
         console.debug(`[${DISPLAY_NAME}] Send attempt ${attempt} did not start a generation.`);
         await waitForIdle(5000);
@@ -221,36 +248,42 @@ async function startGeneration() {
 
 function scheduleContinue() {
     setTimeout(async () => {
-        if (!pendingContinue) return;
-        pendingContinue = false;
+        try {
+            if (!pendingContinue) return;
+            pendingContinue = false;
 
-        if (chainCount >= settings.max_auto_continues) {
-            notify(`Reached ${settings.max_auto_continues} automatic continues. Send a message to resume.`, 'warning');
+            if (chainCount >= settings.max_auto_continues) {
+                notify(`Reached ${settings.max_auto_continues} automatic continues. Send a message to resume.`, 'warning');
+                updateStatus();
+                return;
+            }
+
+            const idle = await waitForIdle();
+            if (!idle) {
+                notify('Automatic continue skipped: the reply was still running.', 'warning');
+                return;
+            }
+
+            const typed = String($('#send_textarea').val() ?? '');
+            if (typed.trim()) {
+                notify('You started typing, so the automatic continue was skipped.', 'info');
+                return;
+            }
+
+            chainCount++;
             updateStatus();
-            return;
-        }
-
-        const idle = await waitForIdle();
-        if (!idle) {
-            notify('Automatic continue skipped: the reply was still running.', 'warning');
-            return;
-        }
-
-        const typed = String($('#send_textarea').val() ?? '');
-        if (typed.trim()) {
-            notify('You started typing, so the automatic continue was skipped.', 'info');
-            return;
-        }
-
-        chainCount++;
-        updateStatus();
-        const started = await startGeneration();
-        if (started) {
-            notify(`Model said y. Continuing (${chainCount}/${settings.max_auto_continues}).`, 'info');
-        } else {
-            chainCount--;
-            updateStatus();
-            notify('Automatic continue did not start. Check that a character chat is open.', 'warning');
+            const started = await startGeneration();
+            if (started) {
+                notify(`Model said y. Continuing (${chainCount}/${settings.max_auto_continues}).`, 'info');
+            } else {
+                chainCount--;
+                updateStatus();
+                notify('Automatic continue did not start. Check that a character chat is open.', 'warning');
+            }
+        } catch (error) {
+            pendingContinue = false;
+            console.error(`[${DISPLAY_NAME}] Automatic continue failed.`, error);
+            notify(`Automatic continue failed: ${error?.message || error}`, 'error');
         }
     }, settings.delay_ms);
 }
