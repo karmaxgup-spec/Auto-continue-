@@ -13,25 +13,17 @@
 // (manifest generate_interceptor), the extension prompt key "st_yn_autocontinue_prompt",
 // the slash command /yn-chain-reset, and DOM ids prefixed with "ynac_".
 
-import {
-    chat,
-    event_types,
-    eventSource,
-    extension_prompt_roles,
-    extension_prompt_types,
-    saveChatDebounced,
-    saveSettingsDebounced,
-    sendChatInput,
-    setExtensionPrompt,
-    updateMessageBlock,
-} from '../../../../script.js';
-import { extension_settings, renderExtensionTemplateAsync } from '../../../extensions.js';
-import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.js';
-import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
+// Everything comes from SillyTavern.getContext(), so the extension does not depend on named
+// exports from script.js, which differ between SillyTavern versions.
+const ctx = () => SillyTavern.getContext();
+
+// Values from SillyTavern's extension prompt enums (script.js).
+const EXTENSION_PROMPT_NONE = -1;
+const EXTENSION_PROMPT_IN_CHAT = 1;
+const EXTENSION_PROMPT_ROLE_SYSTEM = 0;
 
 const KEY = 'st_yn_autocontinue';
 const DISPLAY_NAME = 'Y/N Auto-Continue';
-const FOLDER = 'third-party/st-yn-autocontinue';
 const PROMPT_KEY = 'st_yn_autocontinue_prompt';
 
 const INSTRUCTION = [
@@ -96,10 +88,10 @@ function shouldStripForDisplay(signal) {
 }
 
 function loadSettings() {
-    if (!extension_settings[KEY] || typeof extension_settings[KEY] !== 'object') {
-        extension_settings[KEY] = {};
+    if (!ctx().extensionSettings[KEY] || typeof ctx().extensionSettings[KEY] !== 'object') {
+        ctx().extensionSettings[KEY] = {};
     }
-    const target = extension_settings[KEY];
+    const target = ctx().extensionSettings[KEY];
     for (const [key, value] of Object.entries(DEFAULTS)) {
         if (target[key] === undefined) target[key] = value;
     }
@@ -116,7 +108,7 @@ function clampInt(value, min, max, fallback) {
 }
 
 function save() {
-    saveSettingsDebounced();
+    ctx().saveSettingsDebounced();
 }
 
 function notify(message, kind = 'info') {
@@ -133,9 +125,9 @@ function notify(message, kind = 'info') {
 /** Puts the instruction at the end of the payload while auto-continue is on. */
 function updateInstruction() {
     if (settings.enabled && settings.auto_continue) {
-        setExtensionPrompt(PROMPT_KEY, INSTRUCTION, extension_prompt_types.IN_CHAT, 0, false, extension_prompt_roles.SYSTEM);
+        ctx().setExtensionPrompt(PROMPT_KEY, INSTRUCTION, EXTENSION_PROMPT_IN_CHAT, 0, false, EXTENSION_PROMPT_ROLE_SYSTEM);
     } else {
-        setExtensionPrompt(PROMPT_KEY, '', extension_prompt_types.NONE, 0);
+        ctx().setExtensionPrompt(PROMPT_KEY, '', EXTENSION_PROMPT_NONE, 0);
     }
 }
 
@@ -156,7 +148,7 @@ function interceptor(coreChat) {
 /** @param {number} messageId @param {string} type */
 function onMessageReceived(messageId, type) {
     if (!settings.enabled) return;
-    const message = chat[messageId];
+    const message = ctx().chat[messageId];
     if (!message || message.is_user || message.is_system) return;
 
     const parsed = parseMarker(message.mes);
@@ -179,11 +171,11 @@ function onMessageReceived(messageId, type) {
             if (displayParsed) message.extra.display_text = displayParsed.before;
         }
         try {
-            updateMessageBlock(messageId, message);
+            ctx().updateMessageBlock(messageId, message);
         } catch (error) {
             console.warn(`[${DISPLAY_NAME}] Could not redraw message ${messageId}.`, error);
         }
-        saveChatDebounced();
+        ctx().saveChat();
     }
 
     updateStatus();
@@ -225,7 +217,7 @@ function scheduleContinue() {
         chainCount++;
         updateStatus();
         notify(`Model said y. Continuing (${chainCount}/${settings.max_auto_continues}).`, 'info');
-        await sendChatInput();
+        await ctx().chatInput.send();
     }, settings.delay_ms);
 }
 
@@ -309,6 +301,7 @@ function bindSettingsPanel() {
 }
 
 function registerCommands() {
+    const { SlashCommandParser, SlashCommand } = ctx();
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'yn-chain-reset',
         callback: async () => {
@@ -323,8 +316,12 @@ function registerCommands() {
 
 async function addSettingsPanel() {
     try {
-        const html = await renderExtensionTemplateAsync(FOLDER, 'settings', {});
-        $('#extensions_settings2').append(html);
+        // Load settings.html relative to this script, so the folder name does not matter.
+        const response = await fetch(new URL('settings.html', import.meta.url));
+        if (!response.ok) {
+            throw new Error(`settings.html is missing from this extension folder (HTTP ${response.status}). Reinstall the whole folder.`);
+        }
+        $('#extensions_settings2').append(await response.text());
         bindSettingsPanel();
         refreshSettingsPanel();
     } catch (error) {
@@ -341,9 +338,10 @@ export async function init() {
 
     if (!globalThis.__stYnAutoContinueListening) {
         globalThis.__stYnAutoContinueListening = true;
-        eventSource.on(event_types.MESSAGE_RECEIVED, onMessageReceived);
-        eventSource.on(event_types.GENERATION_STOPPED, onGenerationStopped);
-        eventSource.on(event_types.MESSAGE_SENT, onUserSent);
+        const { eventSource, eventTypes } = ctx();
+        eventSource.on(eventTypes.MESSAGE_RECEIVED, onMessageReceived);
+        eventSource.on(eventTypes.GENERATION_STOPPED, onGenerationStopped);
+        eventSource.on(eventTypes.MESSAGE_SENT, onUserSent);
     }
 
     updateInstruction();
