@@ -181,12 +181,40 @@ function onMessageReceived(messageId, type) {
     updateStatus();
 }
 
-async function waitForIdle(timeoutMs = 30000) {
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Waits until SillyTavern is no longer generating or sending. Uses the same flag the Enter key checks. */
+async function waitForIdle(timeoutMs = 60000) {
     const started = Date.now();
     while (Date.now() - started < timeoutMs) {
-        const stopVisible = $('#mes_stop').css('display') !== 'none';
-        if (!stopVisible) return true;
-        await new Promise(resolve => setTimeout(resolve, 250));
+        if (!ctx().isGenerating()) return true;
+        await sleep(250);
+    }
+    return false;
+}
+
+/** Waits briefly to see whether a generation has begun. */
+async function waitForStart(timeoutMs = 2500) {
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+        if (ctx().isGenerating()) return true;
+        await sleep(100);
+    }
+    return false;
+}
+
+/**
+ * Presses send with an empty box, the same action as Enter, and checks that a generation begins.
+ * Retries a few times in case SillyTavern was still busy.
+ * @returns {Promise<boolean>}
+ */
+async function startGeneration() {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        await ctx().chatInput.send();
+        if (await waitForStart()) return true;
+        console.debug(`[${DISPLAY_NAME}] Send attempt ${attempt} did not start a generation.`);
+        await waitForIdle(5000);
+        await sleep(800);
     }
     return false;
 }
@@ -216,8 +244,14 @@ function scheduleContinue() {
 
         chainCount++;
         updateStatus();
-        notify(`Model said y. Continuing (${chainCount}/${settings.max_auto_continues}).`, 'info');
-        await ctx().chatInput.send();
+        const started = await startGeneration();
+        if (started) {
+            notify(`Model said y. Continuing (${chainCount}/${settings.max_auto_continues}).`, 'info');
+        } else {
+            chainCount--;
+            updateStatus();
+            notify('Automatic continue did not start. Check that a character chat is open.', 'warning');
+        }
     }, settings.delay_ms);
 }
 
