@@ -1,37 +1,28 @@
 // st-yn-autocontinue
 //
-// The model is asked, at the end of every reply, to finish with a single line:
-//   "y"  -> it wants the user to send another message
-//   "n"  -> it is finished
+// You put the y/n instruction in the character card yourself. The model ends a reply with
+// a final line that is only "y" (keep going) or "n" (done).
 //
-// When it writes "y", this extension presses send with an empty box (the same
-// path as the Enter key or the send button), which continues the chat.
-// The y/n marker is removed from the saved reply, and it is removed from the
-// history in later payloads, so the model does not see its own markers.
+// - y: the reply, with its trailing y, is stored in the {{stored}} macro. Put {{stored}} in the
+//   character card or post-history instructions, and the model sees its own last message on the
+//   next turn. The extension then presses send with an empty box, the same as Enter, so the chat continues.
+// - n: nothing is stored and the chat stops.
+// - {{stored}} is cleared when the turn that used it ends. It is also cleared on stop and on errors,
+//   and it lives only in memory, so a page reload starts empty.
+//
+// Also: the y/n is removed from the displayed reply, and from earlier replies in later prompts.
 //
 // Names used: extension_settings.st_yn_autocontinue, globalThis.stYnAutoContinueInterceptor
-// (manifest generate_interceptor), the extension prompt key "st_yn_autocontinue_prompt",
-// the slash command /yn-chain-reset, and DOM ids prefixed with "ynac_".
+// (manifest generate_interceptor), the macro {{stored}}, the slash commands /yn-chain-reset and
+// /yn-stored-clear, and DOM ids prefixed with "ynac_".
 
 // Everything comes from SillyTavern.getContext(), so the extension does not depend on named
 // exports from script.js, which differ between SillyTavern versions.
 const ctx = () => SillyTavern.getContext();
 
-// Values from SillyTavern's extension prompt enums (script.js).
-const EXTENSION_PROMPT_NONE = -1;
-const EXTENSION_PROMPT_IN_CHAT = 1;
-const EXTENSION_PROMPT_ROLE_SYSTEM = 0;
-
 const KEY = 'st_yn_autocontinue';
 const DISPLAY_NAME = 'Y/N Auto-Continue';
-const PROMPT_KEY = 'st_yn_autocontinue_prompt';
-
-const INSTRUCTION = [
-    'At the very end of your reply, add one final line that contains only the letter y or the letter n.',
-    'Write y if you want the user to send another message so the conversation can continue.',
-    'Write n if you are finished and do not need a reply.',
-    'Write nothing after that letter.',
-].join(' ');
+const MACRO_NAME = 'stored';
 
 /** Matches a standalone y or n at the end of the text, optionally wrapped in markdown or punctuation. */
 const MARKER_RE = /(^|\s)[*_`"'(]*([yn])[*_`"')]*[.!]?\s*$/i;
@@ -42,6 +33,7 @@ const CONTINUE_TYPES = ['normal', 'continue'];
 const DEFAULTS = Object.freeze({
     enabled: true,
     auto_continue: true,
+    keep_macro: true,
     strip_marker: true,
     strip_n: true,
     max_auto_continues: 5,
@@ -52,15 +44,18 @@ const DEFAULTS = Object.freeze({
 /** @type {typeof DEFAULTS} */
 let settings;
 
-// Runtime state (not saved).
+// Runtime state. None of this is saved.
+let storedText = '';        // what {{stored}} resolves to
+let turnReceived = false;   // whether the current generation produced a reply
 let chainCount = 0;
 let pendingContinue = false;
 let lastSignal = null;
+let macroRegistered = false;
 
 /**
  * Reads the y/n marker from the end of a message.
  * @param {string} text
- * @returns {{signal: 'y'|'n', before: string}|null} The marker, and the text before it, or null when there is none.
+ * @returns {{signal: 'y'|'n', before: string}|null} The marker and the text before it, or null when there is none.
  */
 export function parseMarker(text) {
     const trimmed = String(text ?? '').replace(/\s+$/, '');
@@ -73,7 +68,7 @@ export function parseMarker(text) {
 }
 
 /**
- * Returns the text with any trailing y/n marker removed. Used for payload history, where both letters go.
+ * Returns the text with any trailing y/n marker removed. Used for prompt history, where both letters go.
  * @param {string} text
  * @returns {string}
  */
@@ -87,11 +82,18 @@ function shouldStripForDisplay(signal) {
     return signal === 'y' || (signal === 'n' && settings.strip_n);
 }
 
+function clampInt(value, min, max, fallback) {
+    const n = Number.parseInt(String(value), 10);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+}
+
 function loadSettings() {
-    if (!ctx().extensionSettings[KEY] || typeof ctx().extensionSettings[KEY] !== 'object') {
-        ctx().extensionSettings[KEY] = {};
+    const store = ctx().extensionSettings;
+    if (!store[KEY] || typeof store[KEY] !== 'object') {
+        store[KEY] = {};
     }
-    const target = ctx().extensionSettings[KEY];
+    const target = store[KEY];
     for (const [key, value] of Object.entries(DEFAULTS)) {
         if (target[key] === undefined) target[key] = value;
     }
@@ -99,12 +101,6 @@ function loadSettings() {
     target.delay_ms = clampInt(target.delay_ms, 300, 10000, DEFAULTS.delay_ms);
     settings = target;
     return settings;
-}
-
-function clampInt(value, min, max, fallback) {
-    const n = Number.parseInt(String(value), 10);
-    if (!Number.isFinite(n)) return fallback;
-    return Math.min(max, Math.max(min, n));
 }
 
 function save() {
@@ -122,18 +118,23 @@ function notify(message, kind = 'info') {
     }
 }
 
-/** Puts the instruction at the end of the payload while auto-continue is on. */
-function updateInstruction() {
-    if (settings.enabled && settings.auto_continue) {
-        ctx().setExtensionPrompt(PROMPT_KEY, INSTRUCTION, EXTENSION_PROMPT_IN_CHAT, 0, false, EXTENSION_PROMPT_ROLE_SYSTEM);
-    } else {
-        ctx().setExtensionPrompt(PROMPT_KEY, '', EXTENSION_PROMPT_NONE, 0);
+/**
+ * Registers {{stored}}. The value is read at the moment the macro is used, so it always reflects the current storedText.
+ */
+function registerStoredMacro() {
+    if (macroRegistered) return;
+    const c = ctx();
+    if (typeof c.registerMacro !== 'function') {
+        console.warn(`[${DISPLAY_NAME}] This SillyTavern version has no macro API, so {{${MACRO_NAME}}} is not available.`);
+        return;
     }
+    c.registerMacro(MACRO_NAME, () => storedText, 'The last reply that ended with y. Empty once that turn is over.');
+    macroRegistered = true;
 }
 
 /**
- * Generation interceptor. Removes trailing y/n markers from earlier assistant messages in the payload.
- * The saved chat is not touched; these are copies made for this request only.
+ * Generation interceptor. Removes trailing y/n markers from earlier assistant messages in the prompt.
+ * It works on copies, so the saved chat is not changed.
  * @param {Array<any>} coreChat
  */
 function interceptor(coreChat) {
@@ -145,16 +146,25 @@ function interceptor(coreChat) {
     }
 }
 
+function onGenerationStarted() {
+    turnReceived = false;
+}
+
 /** @param {number} messageId @param {string} type */
 function onMessageReceived(messageId, type) {
     if (!settings.enabled) return;
     const message = ctx().chat[messageId];
     if (!message || message.is_user || message.is_system) return;
 
-    const parsed = parseMarker(message.mes);
+    turnReceived = true;
+    const raw = String(message.mes ?? '');
+    const parsed = parseMarker(raw);
     lastSignal = parsed ? parsed.signal : null;
-    pendingContinue = !!parsed && parsed.signal === 'y' && settings.auto_continue && CONTINUE_TYPES.includes(type);
 
+    // {{stored}} holds this reply only if it ended with y. Any other finished reply clears it.
+    storedText = parsed?.signal === 'y' && settings.keep_macro ? raw : '';
+
+    pendingContinue = !!parsed && parsed.signal === 'y' && settings.auto_continue && CONTINUE_TYPES.includes(type);
     if (parsed?.signal === 'n') {
         chainCount = 0;
     }
@@ -178,6 +188,29 @@ function onMessageReceived(messageId, type) {
         ctx().saveChat();
     }
 
+    updateStatus();
+}
+
+/**
+ * Clears {{stored}} when a generation ends without a reply (an error, or nothing produced).
+ * A generation that did produce a reply has already set {{stored}} in onMessageReceived.
+ */
+function onGenerationEnded() {
+    if (!turnReceived) {
+        storedText = '';
+    }
+    updateStatus();
+}
+
+function onGenerationStopped() {
+    storedText = '';
+    pendingContinue = false;
+    updateStatus();
+}
+
+function onUserSent() {
+    chainCount = 0;
+    pendingContinue = false;
     updateStatus();
 }
 
@@ -288,36 +321,38 @@ function scheduleContinue() {
     }, settings.delay_ms);
 }
 
-function onGenerationStopped() {
-    pendingContinue = false;
-    updateStatus();
-}
-
-function onUserSent() {
-    chainCount = 0;
-    pendingContinue = false;
-    updateStatus();
-}
-
 function resetChain() {
     chainCount = 0;
     pendingContinue = false;
     updateStatus();
 }
 
+function clearStored() {
+    storedText = '';
+    updateStatus();
+}
+
 function describeState() {
     const lastText = lastSignal ? lastSignal : 'none yet';
-    return `Chain: ${chainCount}/${settings.max_auto_continues}. Last marker: ${lastText}. Auto-continue ${settings.auto_continue ? 'on' : 'off'}.`;
+    const macroText = !settings.keep_macro
+        ? 'Stored macro off.'
+        : storedText ? `{{${MACRO_NAME}}} holds ${storedText.length} characters.` : `{{${MACRO_NAME}}} is empty.`;
+    return `Chain: ${chainCount}/${settings.max_auto_continues}. Last marker: ${lastText}. Auto-continue ${settings.auto_continue ? 'on' : 'off'}. ${macroText}`;
+}
+
+function storedPreview() {
+    if (!storedText) return '(empty)';
+    return storedText.length > 160 ? `${storedText.slice(0, 160)}…` : storedText;
 }
 
 function updateStatus() {
-    const $root = $('#ynac_settings');
-    if (!$root.length) return;
-    $('#ynac_status').text(settings.enabled ? (settings.auto_continue ? 'Active' : 'Strip only') : 'Paused')
+    if (!$('#ynac_settings').length) return;
+    $('#ynac_status').text(settings.enabled ? (settings.auto_continue ? 'Active' : 'Stored only') : 'Paused')
         .toggleClass('ynac-on', !!settings.enabled && !!settings.auto_continue)
         .toggleClass('ynac-off', !settings.enabled || !settings.auto_continue);
     $('#ynac_chain').text(`${chainCount} / ${settings.max_auto_continues}`);
     $('#ynac_last').text(lastSignal ? lastSignal.toUpperCase() : '—');
+    $('#ynac_stored').text(storedPreview());
     $('#ynac_describe').text(describeState());
 }
 
@@ -325,12 +360,12 @@ function refreshSettingsPanel() {
     if (!$('#ynac_settings').length) return;
     $('#ynac_enabled').prop('checked', !!settings.enabled);
     $('#ynac_auto').prop('checked', !!settings.auto_continue);
+    $('#ynac_keep').prop('checked', !!settings.keep_macro);
     $('#ynac_strip').prop('checked', !!settings.strip_marker);
     $('#ynac_strip_n').prop('checked', !!settings.strip_n);
     $('#ynac_toasts').prop('checked', !!settings.show_toasts);
     $('#ynac_max').val(settings.max_auto_continues);
     $('#ynac_delay').val(settings.delay_ms);
-    $('#ynac_describe').text(describeState());
     updateStatus();
 }
 
@@ -338,11 +373,12 @@ function bindSettingsPanel() {
     const toggle = (id, key) => $(`#${id}`).on('change', function () {
         settings[key] = !!$(this).prop('checked');
         save();
-        updateInstruction();
+        if (key === 'keep_macro' && !settings.keep_macro) storedText = '';
         refreshSettingsPanel();
     });
     toggle('ynac_enabled', 'enabled');
     toggle('ynac_auto', 'auto_continue');
+    toggle('ynac_keep', 'keep_macro');
     toggle('ynac_strip', 'strip_marker');
     toggle('ynac_strip_n', 'strip_n');
     toggle('ynac_toasts', 'show_toasts');
@@ -359,11 +395,11 @@ function bindSettingsPanel() {
     });
     $('#ynac_reset').on('click', () => {
         resetChain();
-        refreshSettingsPanel();
         notify('Chain counter reset.', 'success');
     });
-    $('#ynac_show_instruction').on('click', () => {
-        $('#ynac_instruction').text(settings.enabled && settings.auto_continue ? INSTRUCTION : 'Off. Turn on auto-continue to send the instruction.');
+    $('#ynac_clear_stored').on('click', () => {
+        clearStored();
+        notify(`{{${MACRO_NAME}}} cleared.`, 'success');
     });
 }
 
@@ -373,10 +409,18 @@ function registerCommands() {
         name: 'yn-chain-reset',
         callback: async () => {
             resetChain();
-            refreshSettingsPanel();
             return 'Y/N Auto-Continue: chain counter reset.';
         },
         helpString: 'Resets the Y/N Auto-Continue counter so the next "y" can continue again.',
+        returns: 'a confirmation string',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'yn-stored-clear',
+        callback: async () => {
+            clearStored();
+            return `Y/N Auto-Continue: {{${MACRO_NAME}}} cleared.`;
+        },
+        helpString: 'Clears the stored y reply that {{stored}} resolves to.',
         returns: 'a confirmation string',
     }));
 }
@@ -402,20 +446,22 @@ async function addSettingsPanel() {
 export async function init() {
     loadSettings();
     globalThis.stYnAutoContinueInterceptor = interceptor;
+    registerStoredMacro();
 
     if (!globalThis.__stYnAutoContinueListening) {
         globalThis.__stYnAutoContinueListening = true;
         const { eventSource, eventTypes } = ctx();
+        eventSource.on(eventTypes.GENERATION_STARTED, onGenerationStarted);
         eventSource.on(eventTypes.MESSAGE_RECEIVED, onMessageReceived);
         eventSource.on(eventTypes.GENERATION_STOPPED, onGenerationStopped);
+        eventSource.on(eventTypes.GENERATION_ENDED, onGenerationEnded);
         eventSource.on(eventTypes.MESSAGE_SENT, onUserSent);
     }
 
-    updateInstruction();
     registerCommands();
     await addSettingsPanel();
     console.info(`[${DISPLAY_NAME}] ready.`);
 }
 
 // Exported for tests.
-export const __test__ = { INSTRUCTION, MARKER_RE, interceptor, onMessageReceived, updateInstruction, getSettings: () => settings };
+export const __test__ = { MARKER_RE, interceptor, onMessageReceived, onGenerationStarted, onGenerationEnded, getStored: () => storedText, getSettings: () => settings };
